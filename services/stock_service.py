@@ -254,3 +254,22 @@ def set_stock_sum_data(gubn, beginBasDt, strEndDate):
   except Exception as e:
     print(f"❌ [에러 발생 - 요약 데이터] 에러 내용: {str(e)}")
     return {"status": "error", "message": str(e)}
+
+###################
+# 종목 마스터 조회
+####################
+def get_stock_mt_std_list(stock_name: str = ""):
+  """stock_mt_std_select RPC를 호출해 기준 종목 목록을 조회하는 서비스 함수"""
+  try:
+    params = {"p_stock_name": stock_name}
+    response = supabase.rpc("stock_mt_std_select", params).execute()
+    rows = response.data or []
+
+    return {
+        "status": "success",
+        "data": rows,
+        "count": len(rows),
+    }
+
+  except Exception as e:
+    return {"status": "error", "message": str(e)}

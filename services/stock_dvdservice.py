@@ -95,3 +95,23 @@ def process_sync_dividend():
 
     except Exception as e:
         return {"status": "error", "message": str(e)}
+
+# #############################
+# 종목에 따른 배당정보를 가져옴
+# ##############################
+def get_dvd_mt_list(stock_code: str = ""):
+  """dvd_mt_select RPC를 호출해 종목코드 기준 배당 데이터를 조회합니다."""
+  try:
+    # DB RPC 함수의 실제 인자명(예: p_stock_code)에 맞춰 확인해 주세요.
+    params = {"p_stock_code": stock_code}
+    response = supabase.rpc("dvd_mt_select", params).execute()
+    rows = response.data or []
+
+    return {
+        "status": "success",
+        "data": rows,
+        "count": len(rows),
+    }
+
+  except Exception as e:
+    return {"status": "error", "message": str(e)}
