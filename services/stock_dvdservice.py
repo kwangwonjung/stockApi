@@ -115,3 +115,29 @@ def get_dvd_mt_list(stock_code: str = ""):
 
   except Exception as e:
     return {"status": "error", "message": str(e)}
+
+# ########################################
+# 종목코드·배당기준일별 배당기준연도 수정
+# ########################################
+def update_dvd_mt_year(
+    stock_code: str = "",
+    dvd_std_day: str = "",
+    dvd_std_year: str = "",
+):
+  """dvd_mt_year_upsert RPC를 호출해 배당기준연도를 수정합니다."""
+  try:
+    params = {
+        "p_stock_code": stock_code,
+        "p_dvd_std_day": dvd_std_day,
+        "p_dvd_std_year": dvd_std_year,
+    }
+    response = supabase.rpc("dvd_mt_year_upsert", params).execute()
+
+    return {
+        "status": "success",
+        "message": "배당기준연도가 수정되었습니다.",
+        "data": response.data,
+    }
+
+  except Exception as e:
+    return {"status": "error", "message": str(e)}
