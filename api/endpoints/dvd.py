@@ -1,7 +1,6 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
-from services.stock_dvdservice import get_dvd_mt_list
-from services.stock_dvdservice import update_dvd_mt_year
+from services.stock_dvdservice import get_dvd_mt_list, update_dvd_mt_year
 
 router = APIRouter()
 
@@ -22,7 +21,7 @@ class DvdMtYearUpdateRequest(BaseModel):
   dvd_std_day: str
   dvd_std_year: str
 
-@router.post("/dvdmt/year")
+@router.post("/dvdmt-year")
 def post_dvd_mt_year(req: DvdMtYearUpdateRequest):
   return update_dvd_mt_year(
       stock_code=req.stock_code,
