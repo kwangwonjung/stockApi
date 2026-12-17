@@ -93,7 +93,7 @@ def process_stock_day_data():
     kst = timezone(timedelta(hours=9))
     today = datetime.now(kst)
 
-    beginBasDt = (today - timedelta(days=7)).strftime("%Y%m%d")
+    beginBasDt = (today - timedelta(days=100)).strftime("%Y%m%d")
     endBasDt = (today - timedelta(days=1)).strftime("%Y%m%d")
 
     result = set_day_data(rows=rows, beginBasDt=beginBasDt, endBasDt=endBasDt)
