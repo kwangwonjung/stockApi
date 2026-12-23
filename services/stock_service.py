@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 import os
+import threading
 import time
 from core.config import ETF_URL, INDEX_URL, STOCK_URL, URL
 from core.database import supabase
@@ -114,7 +115,6 @@ def _fetch_single_stock_items(session, headers, dr, beginBasDt, endBasDt):
       likeSrtnCd = "&idxNm=코스피&numOfRows=10000"
       targetURL = (
           URL
-          + "service/"
           + INDEX_URL
           + "&serviceKey="
           + service_key
@@ -125,7 +125,6 @@ def _fetch_single_stock_items(session, headers, dr, beginBasDt, endBasDt):
       likeSrtnCd = f"&likeSrtnCd={strStockCode}&numOfRows=10000"
       targetURL = (
           URL
-          + "service/"
           + ETF_URL
           + "&serviceKey="
           + service_key
@@ -136,7 +135,6 @@ def _fetch_single_stock_items(session, headers, dr, beginBasDt, endBasDt):
       likeSrtnCd = f"&likeSrtnCd={strStockCode}&numOfRows=10000"
       targetURL = (
           URL
-          + "service/"
           + STOCK_URL
           + "&serviceKey="
           + service_key
@@ -144,7 +142,6 @@ def _fetch_single_stock_items(session, headers, dr, beginBasDt, endBasDt):
           + likeSrtnCd
       )
 
-    # 요청 간 미세 딜레이를 주어 429(초당 호출 제한) 방지
     time.sleep(0.15)
     res = session.get(targetURL, headers=headers, timeout=(15, 45))
 
@@ -193,7 +190,6 @@ def set_day_data(rows, beginBasDt, endBasDt):
       )
   }
 
-  # 429(Too Many Requests) 발생 시 자동으로 잠시 대기 후 재시도하도록 설정
   session = requests.Session()
   retries = Retry(
       total=5,
@@ -206,7 +202,6 @@ def set_day_data(rows, beginBasDt, endBasDt):
   success_count = 0
   all_upsert_list = []
 
-  # 1단계: 공공데이터 API 트래픽 제한을 넘지 않도록 동시 요청을 3개로 제한
   with ThreadPoolExecutor(max_workers=3) as api_executor:
     futures = [
         api_executor.submit(
@@ -221,8 +216,6 @@ def set_day_data(rows, beginBasDt, endBasDt):
         success_count += 1
         all_upsert_list.extend(items)
 
-  # 2단계: 윈도우 소켓 충돌(WinError 10035) 방지를 위해 DB 업서트는 단일 스레드로 순차 실행
-  # (API 호출이 병렬로 끝났기 때문에 DB 저장만 순차로 해도 전체 시간은 매우 짧습니다)
   for iht in all_upsert_list:
     try:
       supabase.rpc("stock_upsert", iht).execute()
@@ -255,9 +248,10 @@ def set_stock_sum_data(gubn, beginBasDt, strEndDate):
     print(f"❌ [에러 발생 - 요약 데이터] 에러 내용: {str(e)}")
     return {"status": "error", "message": str(e)}
 
+
 ###################
 # 종목 마스터 조회
-####################
+###################
 def get_stock_mt_std_list(stock_name: str = ""):
   """stock_mt_std_select RPC를 호출해 기준 종목 목록을 조회하는 서비스 함수"""
   try:
@@ -269,6 +263,330 @@ def get_stock_mt_std_list(stock_name: str = ""):
         "status": "success",
         "data": rows,
         "count": len(rows),
+    }
+
+  except Exception as e:
+    return {"status": "error", "message": str(e)}
+
+
+###################
+# 종목 집계 기간 조회
+###################
+def get_stock_periods(user_code: str = "musicholic"):
+  """stock_periods RPC를 호출해 조회 기간 목록을 반환하는 서비스 함수"""
+  try:
+    params = {"p_user_code": user_code}
+    response = supabase.rpc("stock_periods", params).execute()
+    rows = response.data or []
+
+    return {
+        "status": "success",
+        "data": rows,
+        "count": len(rows),
+    }
+
+  except Exception as e:
+    return {"status": "error", "message": str(e)}
+
+
+###################
+# 종목 집계 조회
+###################
+
+NAVER_INDEX_URL = (
+    "https://polling.finance.naver.com/api/realtime/domestic/index/{index_code}"
+)
+NAVER_POLLING_URL = (
+    "https://polling.finance.naver.com/api/realtime/domestic/v2/stock"
+    "?itemCodes={stock_code}"
+)
+NAVER_MOBILE_BASIC_URL = "https://m.stock.naver.com/api/stock/{stock_code}/basic"
+NAVER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://m.stock.naver.com/",
+    "Accept": "application/json, text/plain, */*",
+}
+
+NAVER_CACHE_TTL_SEC = float(os.getenv("NAVER_CACHE_TTL_SEC", "30"))
+_NAVER_CACHE: dict[str, tuple[float, float | int | str | None]] = {}
+_NAVER_CACHE_LOCK = threading.Lock()
+_NAVER_SESSION: requests.Session | None = None
+_NAVER_SESSION_LOCK = threading.Lock()
+
+
+def _get_naver_session(pool_size: int = 16) -> requests.Session:
+  global _NAVER_SESSION
+  if _NAVER_SESSION is not None:
+    return _NAVER_SESSION
+
+  with _NAVER_SESSION_LOCK:
+    if _NAVER_SESSION is None:
+      session = requests.Session()
+      retries = Retry(
+          total=2,
+          backoff_factor=0.2,
+          status_forcelist=[429, 502, 503, 504],
+      )
+      adapter = HTTPAdapter(
+          max_retries=retries,
+          pool_connections=pool_size,
+          pool_maxsize=pool_size,
+      )
+      session.mount("https://", adapter)
+      session.headers.update(NAVER_HEADERS)
+      _NAVER_SESSION = session
+  return _NAVER_SESSION
+
+
+def _parse_price_value(val: object) -> float | int | str | None:
+  if val is None or val == "":
+    return None
+  if isinstance(val, (int, float)):
+    return val
+  if isinstance(val, str):
+    cleaned = val.replace(",", "").strip()
+    if not cleaned:
+      return None
+    try:
+      return int(cleaned) if cleaned.isdigit() else float(cleaned)
+    except ValueError:
+      return cleaned
+  return None
+
+
+def _extract_last_price(payload: object) -> float | int | str | None:
+  """네이버 응답에서 closePriceRaw / currentPrice(종가)를 우선 추출"""
+  if isinstance(payload, list):
+    for item in payload:
+      val = _extract_last_price(item)
+      if val is not None:
+        return val
+    return None
+
+  if not isinstance(payload, dict):
+    return None
+
+  for key in (
+      "closePriceRaw",
+      "currentPrice",
+      "current_price",
+      "closePrice",
+      "close_price",
+      "last_price",
+      "lastPrice",
+  ):
+    parsed = _parse_price_value(payload.get(key))
+    if parsed is not None:
+      return parsed
+
+  for container_key in (
+      "datas",
+      "items",
+      "list",
+      "data",
+      "result",
+      "consensus",
+      "stockInfo",
+  ):
+    nested = payload.get(container_key)
+    if isinstance(nested, (dict, list)):
+      val = _extract_last_price(nested)
+      if val is not None:
+        return val
+  return None
+
+
+def fetch_naver_last_price(stock_code: str, timeout: float = 3.0):
+  code = (stock_code or "").strip()
+  if not code:
+    return None
+
+  upper_code = code.upper()
+  now = time.monotonic()
+  if NAVER_CACHE_TTL_SEC > 0:
+    with _NAVER_CACHE_LOCK:
+      cached = _NAVER_CACHE.get(upper_code)
+      if cached and (now - cached[0]) < NAVER_CACHE_TTL_SEC:
+        return cached[1]
+
+  if upper_code == "KOSPI":
+    candidate_urls = [NAVER_INDEX_URL.format(index_code=upper_code)]
+  else:
+    candidate_urls = [
+        NAVER_POLLING_URL.format(stock_code=code),
+        NAVER_MOBILE_BASIC_URL.format(stock_code=code),
+    ]
+
+  session = _get_naver_session()
+  for url in candidate_urls:
+    try:
+      res = session.get(url, timeout=timeout)
+      res.raise_for_status()
+      price = _extract_last_price(res.json())
+      if price is not None:
+        if NAVER_CACHE_TTL_SEC > 0:
+          with _NAVER_CACHE_LOCK:
+            _NAVER_CACHE[upper_code] = (time.monotonic(), price)
+        return price
+    except Exception as e:
+      print(f"[NAVER ERR] url={url} code={code} err={e!r}")
+
+  return None
+
+
+def _to_float(val: object) -> float | None:
+  if val is None or val == "":
+    return None
+  if isinstance(val, bool):
+    return None
+  if isinstance(val, (int, float)):
+    return float(val)
+  if isinstance(val, str):
+    cleaned = val.replace(",", "").strip()
+    if not cleaned:
+      return None
+    try:
+      return float(cleaned)
+    except ValueError:
+      return None
+  return None
+
+
+def _calculate_stock_metrics(row: dict, last_price_raw: object) -> dict:
+  """종가(last_price) 및 배당 금액 기준 파생 지표를 계산"""
+  last_price = _to_float(last_price_raw)
+  today_stock_avg = _to_float(row.get("today_stock_avg"))
+  stock_avg = _to_float(row.get("stock_avg"))
+  dvd_amt_01 = _to_float(row.get("dvd_amt_01"))
+  dvd_amt_02 = _to_float(row.get("dvd_amt_02"))
+  dvd_amt_03 = _to_float(row.get("dvd_amt_03"))
+
+  diff_50 = (
+      round(last_price - today_stock_avg, 2)
+      if last_price is not None and today_stock_avg is not None
+      else None
+  )
+
+  diff_avg = (
+      round(last_price - stock_avg, 2)
+      if last_price is not None and stock_avg is not None
+      else None
+  )
+
+  rate = (
+      round(((last_price / stock_avg) - 1.0) * 100.0, 2)
+      if last_price is not None and stock_avg not in (None, 0.0)
+      else None
+  )
+
+  if last_price not in (None, 0.0):
+    dvd_rate_01 = round((dvd_amt_01 or 0.0) / last_price * 100.0, 2)
+    dvd_rate_02 = round((dvd_amt_02 or 0.0) / last_price * 100.0, 2)
+    dvd_rate_03 = round((dvd_amt_03 or 0.0) / last_price * 100.0, 2)
+    dvd_rate_avg = round((dvd_rate_01 + dvd_rate_02 + dvd_rate_03) / 3.0, 2)
+  else:
+    dvd_rate_01 = 0.0 if dvd_amt_01 is not None else None
+    dvd_rate_02 = 0.0 if dvd_amt_02 is not None else None
+    dvd_rate_03 = 0.0 if dvd_amt_03 is not None else None
+    dvd_rate_avg = (
+        round((dvd_rate_01 + dvd_rate_02 + dvd_rate_03) / 3.0, 2)
+        if all(v is not None for v in (dvd_rate_01, dvd_rate_02, dvd_rate_03))
+        else None
+    )
+
+  return {
+      "last_price": last_price_raw,
+      "diff_50": diff_50,
+      "diff_avg": diff_avg,
+      "rate": rate,
+      "dvd_rate_01": dvd_rate_01,
+      "dvd_rate_02": dvd_rate_02,
+      "dvd_rate_03": dvd_rate_03,
+      "dvd_rate_avg": dvd_rate_avg,
+  }
+
+
+def get_stock_sum(
+    from_yyyymm: str,
+    to_yyyymm: str,
+    stock_code: str = "",
+    kospi_100: str = "",
+    kospi_200: str = "",
+    krx_100: str = "",
+    korea_value: str = "",
+    kospi_highdiv50: str = "",
+    kospi_growth50: str = "",
+    krx_reits: str = "",
+    stock_yn: str = "",
+    max_workers: int = 12,
+):
+  """stock_sum_select RPC를 호출해 종목 집계 데이터, 네이버 종가 및 파생 지표를 rate 오름차순으로 반환"""
+  try:
+    params = {
+        "p_from_yyyymm": from_yyyymm,
+        "p_to_yyyymm": to_yyyymm,
+        "p_stock_code": stock_code,
+        "p_kospi_100": kospi_100,
+        "p_kospi_200": kospi_200,
+        "p_krx_100": krx_100,
+        "p_korea_value": korea_value,
+        "p_kospi_highdiv50": kospi_highdiv50,
+        "p_kospi_growth50": kospi_growth50,
+        "p_krx_reits": krx_reits,
+        "p_stock_yn": stock_yn,
+    }
+    response = supabase.rpc("stock_sum_select", params).execute()
+    rows = list(response.data or [])
+
+    unique_codes = {
+        str(row.get("stock_code", "")).strip()
+        for row in rows
+        if isinstance(row, dict) and str(row.get("stock_code", "")).strip()
+    }
+
+    price_map: dict[str, float | int | str | None] = {}
+    if unique_codes:
+      workers = min(max_workers, len(unique_codes))
+      with ThreadPoolExecutor(max_workers=workers) as executor:
+        future_to_code = {
+            executor.submit(fetch_naver_last_price, code): code
+            for code in unique_codes
+        }
+        for future in as_completed(future_to_code):
+          code = future_to_code[future]
+          try:
+            price_map[code] = future.result()
+          except Exception:
+            price_map[code] = None
+
+    enriched_rows = []
+    for row in rows:
+      if isinstance(row, dict):
+        code = str(row.get("stock_code", "")).strip()
+        last_price_raw = price_map.get(code)
+        metrics = _calculate_stock_metrics(row, last_price_raw)
+        enriched_rows.append({
+            **row,
+            **metrics,
+        })
+      else:
+        enriched_rows.append(row)
+
+    enriched_rows.sort(
+        key=lambda r: (
+            float("inf")
+            if not isinstance(r, dict) or r.get("rate") is None
+            else float(r["rate"])
+        )
+    )
+
+    return {
+        "status": "success",
+        "data": enriched_rows,
+        "count": len(enriched_rows),
     }
 
   except Exception as e:
