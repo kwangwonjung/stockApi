@@ -94,8 +94,8 @@ def process_stock_day_data():
     kst = timezone(timedelta(hours=9))
     today = datetime.now(kst)
 
-    beginBasDt = (today - timedelta(days=100)).strftime("%Y%m%d")
-    endBasDt = (today - timedelta(days=1)).strftime("%Y%m%d")
+    beginBasDt = (today - timedelta(days=50)).strftime("%Y%m%d")
+    endBasDt = (today).strftime("%Y%m%d")
 
     result = set_day_data(rows=rows, beginBasDt=beginBasDt, endBasDt=endBasDt)
     return result
@@ -141,7 +141,7 @@ def _fetch_single_stock_items(session, headers, dr, beginBasDt, endBasDt):
           + f"&beginBasDt={beginBasDt}&endBasDt={endBasDt}"
           + likeSrtnCd
       )
-
+    
     time.sleep(0.15)
     res = session.get(targetURL, headers=headers, timeout=(15, 45))
 
