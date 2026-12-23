@@ -44,6 +44,7 @@ class StockSumRequest(BaseModel):
     kospi_growth50: str = ""
     krx_reits: str = ""
     stock_yn: str = ""
+    target_price: str = ""
 
 @router.post("/stock-sum")
 def query_stock_sum(req: StockSumRequest):
@@ -59,6 +60,7 @@ def query_stock_sum(req: StockSumRequest):
         kospi_growth50=req.kospi_growth50,
         krx_reits=req.krx_reits,
         stock_yn=req.stock_yn,
+        target_price=req.target_price,
     )
     if result.get("status") == "error":
         raise HTTPException(status_code=500, detail=result.get("message"))

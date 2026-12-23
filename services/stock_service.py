@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as dt_time, timedelta, timezone
 import os
 import threading
 import time
@@ -14,6 +14,7 @@ from urllib3.util.retry import Retry
 load_dotenv()
 
 service_key = os.getenv("SERVICE_KEY", "")
+KST = timezone(timedelta(hours=9))
 
 
 def process_stock_month_data(
@@ -91,8 +92,7 @@ def process_stock_day_data():
           "processed_count": 0,
       }
 
-    kst = timezone(timedelta(hours=9))
-    today = datetime.now(kst)
+    today = datetime.now(KST)
 
     beginBasDt = (today - timedelta(days=50)).strftime("%Y%m%d")
     endBasDt = (today).strftime("%Y%m%d")
@@ -141,7 +141,7 @@ def _fetch_single_stock_items(session, headers, dr, beginBasDt, endBasDt):
           + f"&beginBasDt={beginBasDt}&endBasDt={endBasDt}"
           + likeSrtnCd
       )
-    
+
     time.sleep(0.15)
     res = session.get(targetURL, headers=headers, timeout=(15, 45))
 
@@ -300,21 +300,46 @@ NAVER_POLLING_URL = (
     "https://polling.finance.naver.com/api/realtime/domestic/v2/stock"
     "?itemCodes={stock_code}"
 )
+NAVER_NXT_POLLING_URL = (
+    "https://polling.finance.naver.com/api/realtime/domestic/NXT/stock"
+    "/{stock_code}"
+)
 NAVER_MOBILE_BASIC_URL = "https://m.stock.naver.com/api/stock/{stock_code}/basic"
+NAVER_CONSENSUS_URL = (
+    "https://stock.naver.com/api/stockSecurity/items/v2/domestic/"
+    "{stock_code}/consensus"
+)
 NAVER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Referer": "https://m.stock.naver.com/",
+    "Referer": "https://stock.naver.com/",
     "Accept": "application/json, text/plain, */*",
 }
 
 NAVER_CACHE_TTL_SEC = float(os.getenv("NAVER_CACHE_TTL_SEC", "30"))
 _NAVER_CACHE: dict[str, tuple[float, float | int | str | None]] = {}
 _NAVER_CACHE_LOCK = threading.Lock()
+_NAVER_TARGET_PRICE_CACHE: dict[str, tuple[float, float | int | None]] = {}
+_NAVER_TARGET_PRICE_CACHE_LOCK = threading.Lock()
 _NAVER_SESSION: requests.Session | None = None
 _NAVER_SESSION_LOCK = threading.Lock()
+
+
+def _is_nxt_polling_window(now_kst: datetime | None = None) -> bool:
+  """KST 08:00~09:00, 15:40~20:00 구간 여부 확인"""
+  current = (now_kst or datetime.now(KST)).time()
+  in_morning = dt_time(8, 0) <= current < dt_time(9, 0)
+  in_after = dt_time(15, 40) <= current <= dt_time(20, 0)
+  return in_morning or in_after
+
+
+def get_naver_polling_url(now_kst: datetime | None = None) -> tuple[str, bool]:
+  """현재 시각 기준 폴링 URL과 NXT 여부 반환"""
+  if _is_nxt_polling_window(now_kst):
+    return NAVER_NXT_POLLING_URL, True
+  return NAVER_POLLING_URL, False
 
 
 def _get_naver_session(pool_size: int = 16) -> requests.Session:
@@ -354,6 +379,31 @@ def _parse_price_value(val: object) -> float | int | str | None:
       return int(cleaned) if cleaned.isdigit() else float(cleaned)
     except ValueError:
       return cleaned
+  return None
+
+
+def _extract_nxt_close_price_raw(payload: object) -> float | int | str | None:
+  """NXT 응답에서 closePriceRaw 프로퍼티만 추출"""
+  if isinstance(payload, list):
+    for item in payload:
+      val = _extract_nxt_close_price_raw(item)
+      if val is not None:
+        return val
+    return None
+
+  if not isinstance(payload, dict):
+    return None
+
+  if "closePriceRaw" in payload:
+    parsed = _parse_price_value(payload.get("closePriceRaw"))
+    if parsed is not None:
+      return parsed
+
+  for nested in payload.values():
+    if isinstance(nested, (dict, list)):
+      val = _extract_nxt_close_price_raw(nested)
+      if val is not None:
+        return val
   return None
 
 
@@ -399,42 +449,119 @@ def _extract_last_price(payload: object) -> float | int | str | None:
   return None
 
 
+def _extract_target_price_mean(payload: object) -> float | int | None:
+  """네이버 컨센서스 응답에서 targetPriceMean 값을 재귀적으로 추출"""
+  if isinstance(payload, list):
+    for item in payload:
+      val = _extract_target_price_mean(item)
+      if val is not None:
+        return val
+    return None
+
+  if not isinstance(payload, dict):
+    return None
+
+  for key in ("targetPriceMean", "target_price_mean"):
+    parsed = _parse_price_value(payload.get(key))
+    if isinstance(parsed, (int, float)):
+      return parsed
+
+  for nested in payload.values():
+    if isinstance(nested, (dict, list)):
+      val = _extract_target_price_mean(nested)
+      if val is not None:
+        return val
+  return None
+
+
 def fetch_naver_last_price(stock_code: str, timeout: float = 3.0):
   code = (stock_code or "").strip()
   if not code:
     return None
 
   upper_code = code.upper()
+  polling_template, is_nxt = get_naver_polling_url()
+  cache_key = (
+      upper_code
+      if upper_code == "KOSPI"
+      else f"{'nxt' if is_nxt else 'v2'}:{upper_code}"
+  )
+
   now = time.monotonic()
   if NAVER_CACHE_TTL_SEC > 0:
     with _NAVER_CACHE_LOCK:
-      cached = _NAVER_CACHE.get(upper_code)
+      cached = _NAVER_CACHE.get(cache_key)
       if cached and (now - cached[0]) < NAVER_CACHE_TTL_SEC:
         return cached[1]
 
   if upper_code == "KOSPI":
-    candidate_urls = [NAVER_INDEX_URL.format(index_code=upper_code)]
+    candidates = [(NAVER_INDEX_URL.format(index_code=upper_code), False)]
+  elif is_nxt:
+    candidates = [
+        (polling_template.format(stock_code=code), True),          # 1) NXT (closePriceRaw)
+        (NAVER_POLLING_URL.format(stock_code=code), False),       # 2) v2/stock 폴백
+        (NAVER_MOBILE_BASIC_URL.format(stock_code=code), False),  # 3) m.stock 폴백
+    ]
   else:
-    candidate_urls = [
-        NAVER_POLLING_URL.format(stock_code=code),
-        NAVER_MOBILE_BASIC_URL.format(stock_code=code),
+    candidates = [
+        (polling_template.format(stock_code=code), False),
+        (NAVER_MOBILE_BASIC_URL.format(stock_code=code), False),
     ]
 
   session = _get_naver_session()
-  for url in candidate_urls:
+  for url, use_nxt_extractor in candidates:
     try:
       res = session.get(url, timeout=timeout)
       res.raise_for_status()
-      price = _extract_last_price(res.json())
+      payload = res.json()
+      price = (
+          _extract_nxt_close_price_raw(payload)
+          if use_nxt_extractor
+          else _extract_last_price(payload)
+      )
       if price is not None:
         if NAVER_CACHE_TTL_SEC > 0:
           with _NAVER_CACHE_LOCK:
-            _NAVER_CACHE[upper_code] = (time.monotonic(), price)
+            _NAVER_CACHE[cache_key] = (time.monotonic(), price)
         return price
     except Exception as e:
       print(f"[NAVER ERR] url={url} code={code} err={e!r}")
 
   return None
+
+
+def fetch_naver_target_price(
+    stock_code: str, timeout: float = 3.0
+) -> float | int | None:
+  """네이버 컨센서스 API에서 targetPriceMean 조회 (KOSPI 제외)"""
+  code = (stock_code or "").strip()
+  if not code:
+    return None
+
+  upper_code = code.upper()
+  if upper_code == "KOSPI":
+    return None
+
+  now = time.monotonic()
+  if NAVER_CACHE_TTL_SEC > 0:
+    with _NAVER_TARGET_PRICE_CACHE_LOCK:
+      cached = _NAVER_TARGET_PRICE_CACHE.get(upper_code)
+      if cached and (now - cached[0]) < NAVER_CACHE_TTL_SEC:
+        return cached[1]
+
+  url = NAVER_CONSENSUS_URL.format(stock_code=code)
+  session = _get_naver_session()
+  try:
+    res = session.get(url, timeout=timeout)
+    res.raise_for_status()
+    target_price = _extract_target_price_mean(res.json())
+    if NAVER_CACHE_TTL_SEC > 0:
+      with _NAVER_TARGET_PRICE_CACHE_LOCK:
+        _NAVER_TARGET_PRICE_CACHE[upper_code] = (time.monotonic(), target_price)
+    return target_price
+  except Exception as e:
+    print(f"[NAVER CONSENSUS ERR] url={url} code={code} err={e!r}")
+    return None
 
 
 def _to_float(val: object) -> float | None:
@@ -521,6 +648,7 @@ def get_stock_sum(
     kospi_growth50: str = "",
     krx_reits: str = "",
     stock_yn: str = "",
+    target_price: str = "",
     max_workers: int = 12,
 ):
   """stock_sum_select RPC를 호출해 종목 집계 데이터, 네이버 종가 및 파생 지표를 rate 오름차순으로 반환"""
@@ -562,15 +690,58 @@ def get_stock_sum(
           except Exception:
             price_map[code] = None
 
+    fetch_target_price = str(target_price or "").strip().upper() in (
+        "Y",
+        "TRUE",
+        "1",
+    )
+    target_price_map: dict[str, float | int | None] = {}
+    if fetch_target_price:
+      target_codes = {
+          code for code in unique_codes if code.upper() != "KOSPI"
+      }
+      if target_codes:
+        workers = min(max_workers, len(target_codes))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+          future_to_code = {
+              executor.submit(fetch_naver_target_price, code): code
+              for code in target_codes
+          }
+          for future in as_completed(future_to_code):
+            code = future_to_code[future]
+            try:
+              target_price_map[code] = future.result()
+            except Exception:
+              target_price_map[code] = None
+
     enriched_rows = []
     for row in rows:
       if isinstance(row, dict):
         code = str(row.get("stock_code", "")).strip()
         last_price_raw = price_map.get(code)
         metrics = _calculate_stock_metrics(row, last_price_raw)
+        row_target_price = (
+            target_price_map.get(code)
+            if fetch_target_price and code.upper() != "KOSPI"
+            else None
+        )
+        target_price_num = _to_float(row_target_price)
+        target_price_85 = (
+            round(target_price_num * 0.85, 2)
+            if target_price_num is not None
+            else None
+        )
+        target_price_89 = (
+            round(target_price_num * 0.89, 2)
+            if target_price_num is not None
+            else None
+        )
         enriched_rows.append({
             **row,
             **metrics,
+            "target_price": row_target_price,
+            "target_price_85": target_price_85,
+            "target_price_89": target_price_89,
         })
       else:
         enriched_rows.append(row)
